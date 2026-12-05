@@ -1,0 +1,6 @@
+# JANGAN PERNAH mengunggah data pribadi alumni atau kredensial rahasia ke repositori publik GitHub Pages!
+assets/real-members-local.js
+google-apps-script/Import_56_Anggota_Real_TMUA.csv
+client_secret*.json
+*.env
+.DS_Store
