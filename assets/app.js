@@ -1322,7 +1322,7 @@
                   </select>
                 </div>
                 <div class="field-group"><label class="field-label">Tanggal Lahir</label><input type="date" name="birth_date" value="${esc(m.birth_date || '')}"></div>
-                <div class="field-group full"><label class="field-label">Status Keanggotaan</label>
+                <div class="field-group ${isEdit ? '' : 'full'}"><label class="field-label">Status Keanggotaan</label>
                   <select name="status">
                     <option value="admin_verified" ${(m.status || 'admin_verified') === 'admin_verified' ? 'selected' : ''}>Anggota Terverifikasi (Nomor Anggota Otomatis)</option>
                     <option value="email_verified" ${m.status === 'email_verified' ? 'selected' : ''}>Menunggu Verifikasi Admin</option>
@@ -1330,6 +1330,13 @@
                     <option value="rejected" ${m.status === 'rejected' ? 'selected' : ''}>Ditolak</option>
                   </select>
                 </div>
+                ${isEdit ? `
+                  <div class="field-group">
+                    <label class="field-label">Nomor Anggota (Opsional / Koreksi)</label>
+                    <input type="text" name="member_number" value="${esc(m.member_number || '')}" placeholder="Otomatis: TMUA-XXXX-0001">
+                    <span style="font-size:11px;color:#6b7280;">Jika Angkatan TMUA diubah, tahun pada nomor otomatis ikut menyesuaikan.</span>
+                  </div>
+                ` : ''}
               </div>
 
               <div id="formTabAddr" class="form-grid" style="display:none;">

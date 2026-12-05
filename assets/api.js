@@ -14,9 +14,32 @@
     return new Date().toISOString().slice(0, 19) + 'Z';
   }
 
-  function makeMemberNumber(gen, id) {
+  function extractSequence(memberNumber) {
+    const m = String(memberNumber || '').trim().match(/(\d+)$/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function getNextVerifiedSequence(members) {
+    const used = new Set();
+    members.forEach(m => {
+      if (m.status === 'admin_verified' && m.member_number) {
+        const seq = extractSequence(m.member_number);
+        if (seq > 0) used.add(seq);
+      }
+    });
+    let seq = 1;
+    while (used.has(seq)) seq++;
+    return seq;
+  }
+
+  function makeMemberNumber(gen, seq) {
     const cleanGen = String(gen || 'NA').replace(/\s+/g, '');
-    return `TMUA-${cleanGen}-${String(id).padStart(4, '0')}`;
+    return `TMUA-${cleanGen}-${String(seq).padStart(4, '0')}`;
+  }
+
+  function syncMemberNumberGeneration(existingNumber, gen, fallbackSeq) {
+    const seq = extractSequence(existingNumber) || Number(fallbackSeq) || 1;
+    return makeMemberNumber(gen, seq);
   }
 
   function defaultSeed() {
@@ -300,6 +323,9 @@
         EDITABLE_PROFILE_FIELDS.forEach(k => {
           if (payload[k] !== undefined) actorMember[k] = payload[k];
         });
+        if (actorMember.status === 'admin_verified' && actorMember.member_number) {
+          actorMember.member_number = syncMemberNumberGeneration(actorMember.member_number, actorMember.tmua_generation, actorMember.id);
+        }
         pushAudit(db, 'pembaruan_profil_mandiri', actorEmail, `Profil diperbarui oleh anggota #${actorMember.id}`);
         saveDb(db);
         return actorMember;
@@ -351,13 +377,14 @@
         }
         const id = db.nextId++;
         const st = payload.status || 'admin_verified';
+        const nextSeq = st === 'admin_verified' ? getNextVerifiedSequence(db.members) : 0;
         const member = {
           id,
           email,
           consent: true,
           status: st,
           roles: email === superEmail() ? ['super_admin', 'admin', 'anggota'] : ['anggota'],
-          member_number: st === 'admin_verified' ? makeMemberNumber(payload.tmua_generation, id) : '',
+          member_number: st === 'admin_verified' ? makeMemberNumber(payload.tmua_generation, nextSeq) : '',
           photo_url: '',
           ktp_url: '',
           rejected_reason: '',
@@ -385,13 +412,23 @@
           }
           found.email = newEmail;
         }
+        const prevNum = String(found.member_number || '').trim();
+        const explicitNum = typeof payload.member_number === 'string' ? payload.member_number.trim() : null;
         EDITABLE_PROFILE_FIELDS.forEach(k => {
           if (payload[k] !== undefined) found[k] = payload[k];
         });
         if (payload.status) found.status = payload.status;
-        if (found.status === 'admin_verified' && !found.member_number) {
-          found.member_number = makeMemberNumber(found.tmua_generation, found.id);
-          found.admin_verified_at = nowIso();
+        if (found.status === 'admin_verified') {
+          if (explicitNum && explicitNum !== prevNum) {
+            const dup = db.members.some(m => Number(m.id) !== Number(found.id) && String(m.member_number || '').trim().toUpperCase() === explicitNum.toUpperCase());
+            if (dup) throw new Error(`Nomor anggota ${explicitNum} sudah digunakan anggota lain.`);
+            found.member_number = explicitNum.toUpperCase();
+          } else if (prevNum) {
+            found.member_number = syncMemberNumberGeneration(prevNum, found.tmua_generation, found.id);
+          } else {
+            found.member_number = makeMemberNumber(found.tmua_generation, getNextVerifiedSequence(db.members));
+          }
+          if (!found.admin_verified_at) found.admin_verified_at = nowIso();
           found.rejected_reason = '';
         }
         pushAudit(db, 'admin_ubah_anggota', actorEmail, `Memperbarui data #${found.id} (${found.full_name})`);
@@ -406,7 +443,8 @@
         found.status = 'admin_verified';
         found.rejected_reason = '';
         found.admin_verified_at = nowIso();
-        if (!found.member_number) found.member_number = makeMemberNumber(found.tmua_generation, found.id);
+        if (!found.member_number) found.member_number = makeMemberNumber(found.tmua_generation, getNextVerifiedSequence(db.members));
+        else found.member_number = syncMemberNumberGeneration(found.member_number, found.tmua_generation, found.id);
         pushAudit(db, 'verifikasi_admin', actorEmail, `Menyetujui #${found.id} → ${found.member_number}`);
         saveDb(db);
         return found;

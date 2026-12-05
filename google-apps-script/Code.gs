@@ -260,6 +260,10 @@ function handleAuthenticatedAction_(action, payload, googleUser, actorEmail) {
         'infak_commitment', 'infak_payment_method', 'website'
       ];
       allowed.forEach(k => { if (payload[k] !== undefined) actorMember[k] = payload[k]; });
+      // Jika sudah punya nomor anggota dan Angkatan TMUA diubah, otomatis sesuaikan tahun pada nomor anggota
+      if (actorMember.status === 'admin_verified' && actorMember.member_number) {
+        actorMember.member_number = syncMemberNumberGeneration_(actorMember.member_number, actorMember.tmua_generation, actorMember.id);
+      }
       writeMemberRow_(memberSheet, actorMember);
       appendAudit_(auditSheet, 'pembaruan_profil_mandiri', actorEmail, `Profil diperbarui oleh anggota #${actorMember.id}`);
       return actorMember;
@@ -314,6 +318,7 @@ function handleAuthenticatedAction_(action, payload, googleUser, actorEmail) {
       const nextId = getNextId_(members);
       const st = payload.status || 'admin_verified';
       const now = nowIso_();
+      const nextSeq = st === 'admin_verified' ? getNextVerifiedSequence_(members) : 0;
       const created = {
         ...payload,
         id: nextId,
@@ -321,7 +326,7 @@ function handleAuthenticatedAction_(action, payload, googleUser, actorEmail) {
         consent: true,
         status: st,
         roles: email === SUPER_ADMIN_EMAIL ? ['super_admin', 'admin', 'anggota'] : ['anggota'],
-        member_number: st === 'admin_verified' ? makeMemberNumber_(payload.tmua_generation, nextId) : '',
+        member_number: st === 'admin_verified' ? makeMemberNumber_(payload.tmua_generation, nextSeq) : '',
         photo_url: '',
         ktp_url: '',
         rejected_reason: '',
@@ -344,17 +349,30 @@ function handleAuthenticatedAction_(action, payload, googleUser, actorEmail) {
         }
         found.email = newEm;
       }
+      const prevMemberNum = String(found.member_number || '').trim();
+      const explicitMemberNum = (typeof payload.member_number === 'string') ? payload.member_number.trim() : null;
       Object.keys(payload).forEach(k => {
-        if (k === 'id' || k === 'email' || k === 'roles' || k === '_row') return;
+        if (k === 'id' || k === 'email' || k === 'roles' || k === '_row' || k === 'member_number') return;
         if (payload[k] !== undefined) found[k] = payload[k];
       });
-      if (found.status === 'admin_verified' && !found.member_number) {
-        found.member_number = makeMemberNumber_(found.tmua_generation, found.id);
-        found.admin_verified_at = nowIso_();
+      if (found.status === 'admin_verified') {
+        if (explicitMemberNum && explicitMemberNum !== prevMemberNum) {
+          // Admin mengubah nomor anggota secara manual — pastikan tidak bentrok dengan anggota lain
+          const dupNum = members.some(m => Number(m.id) !== Number(found.id) && String(m.member_number || '').trim().toUpperCase() === explicitMemberNum.toUpperCase());
+          if (dupNum) throw new Error('Nomor anggota ' + explicitMemberNum + ' sudah digunakan anggota lain.');
+          found.member_number = explicitMemberNum.toUpperCase();
+        } else if (prevMemberNum) {
+          // Pertahankan nomor urut belakang, tetapi otomatis perbarui bagian Angkatan TMUA
+          found.member_number = syncMemberNumberGeneration_(prevMemberNum, found.tmua_generation, found.id);
+        } else {
+          // Baru pertama kali diverifikasi -> pakai urutan terverifikasi berikutnya (bukan row ID!)
+          found.member_number = makeMemberNumber_(found.tmua_generation, getNextVerifiedSequence_(members));
+        }
+        if (!found.admin_verified_at) found.admin_verified_at = nowIso_();
         found.rejected_reason = '';
       }
       writeMemberRow_(memberSheet, found);
-      appendAudit_(auditSheet, 'admin_ubah_anggota', actorEmail, `Memperbarui #${found.id}: ${found.full_name}`);
+      appendAudit_(auditSheet, 'admin_ubah_anggota', actorEmail, `Memperbarui #${found.id}: ${found.full_name} (${found.member_number || '-'})`);
       return found;
     }
 
@@ -365,7 +383,11 @@ function handleAuthenticatedAction_(action, payload, googleUser, actorEmail) {
       found.status = 'admin_verified';
       found.rejected_reason = '';
       found.admin_verified_at = nowIso_();
-      if (!found.member_number) found.member_number = makeMemberNumber_(found.tmua_generation, found.id);
+      if (!found.member_number) {
+        found.member_number = makeMemberNumber_(found.tmua_generation, getNextVerifiedSequence_(members));
+      } else {
+        found.member_number = syncMemberNumberGeneration_(found.member_number, found.tmua_generation, found.id);
+      }
       writeMemberRow_(memberSheet, found);
       appendAudit_(auditSheet, 'verifikasi_admin', actorEmail, `Menyetujui #${found.id} -> ${found.member_number}`);
       return found;
@@ -550,9 +572,79 @@ function getNextId_(members) {
   return members.reduce((max, m) => Math.max(max, Number(m.id) || 0), 0) + 1;
 }
 
-function makeMemberNumber_(gen, id) {
+function extractSequence_(memberNumber) {
+  const s = String(memberNumber || '').trim();
+  const m = s.match(/(\d+)$/);
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * Mengambil nomor urut berikutnya KHUSUS berdasarkan anggota yang sudah memiliki nomor (terverifikasi).
+ * Pendaftar yang belum diverifikasi tidak akan pernah memakan nomor urut!
+ * Juga mengisi celah kosong jika nomor urut sebelumnya belum terpakai.
+ */
+function getNextVerifiedSequence_(members) {
+  const used = new Set();
+  members.forEach(m => {
+    if (m.status === 'admin_verified' && m.member_number) {
+      const seq = extractSequence_(m.member_number);
+      if (seq > 0) used.add(seq);
+    }
+  });
+  let seq = 1;
+  while (used.has(seq)) seq++;
+  return seq;
+}
+
+function makeMemberNumber_(gen, seq) {
   const cleanGen = String(gen || 'NA').replace(/\s+/g, '');
-  return `TMUA-${cleanGen}-${String(id).padStart(5, '0')}`;
+  return `TMUA-${cleanGen}-${String(seq).padStart(4, '0')}`;
+}
+
+function syncMemberNumberGeneration_(existingNumber, gen, fallbackSeq) {
+  const seq = extractSequence_(existingNumber) || Number(fallbackSeq) || 1;
+  return makeMemberNumber_(gen, seq);
+}
+
+/**
+ * Utilitas sekali klik di Apps Script (pilih `rapikanNomorAnggota` -> klik Run):
+ * 1. Menyesuaikan tahun Angkatan TMUA pada seluruh nomor anggota (mis. Nugroho 2008 -> 2004).
+ * 2. Merapikan celah nomor urut anggota baru yang loncat (mis. 00058 -> 0057 bila 0057 kosong).
+ */
+function rapikanNomorAnggota() {
+  const { memberSheet, auditSheet } = getSheets_();
+  const members = readAllMembers_(memberSheet);
+  const used = new Set();
+  let updatedCount = 0;
+
+  // Langkah 1: Sinkronkan angkatan & format 4 digit untuk semua anggota terverifikasi
+  const verified = members
+    .filter(m => m.status === 'admin_verified' && m.member_number)
+    .sort((a, b) => extractSequence_(a.member_number) - extractSequence_(b.member_number));
+
+  verified.forEach(m => {
+    let seq = extractSequence_(m.member_number);
+    // Jika ada celah kosong pada nomor urut baru (misal 57 kosong tapi 58 ada), isi celah terkecil
+    let targetSeq = seq;
+    let firstGap = 1;
+    while (used.has(firstGap)) firstGap++;
+    if (seq > 56 && firstGap < seq) {
+      targetSeq = firstGap;
+    }
+    used.add(targetSeq);
+    const ideal = makeMemberNumber_(m.tmua_generation, targetSeq);
+    if (m.member_number !== ideal) {
+      Logger.log(`Update ${m.full_name}: ${m.member_number} -> ${ideal}`);
+      m.member_number = ideal;
+      writeMemberRow_(memberSheet, m);
+      updatedCount++;
+    }
+  });
+
+  if (updatedCount > 0) {
+    appendAudit_(auditSheet, 'rapikan_nomor_anggota', SUPER_ADMIN_EMAIL, `Merapikan ${updatedCount} nomor anggota secara otomatis.`);
+  }
+  Logger.log(`Selesai! Total nomor anggota diperbarui: ${updatedCount}`);
 }
 
 function computeStats_(members) {
